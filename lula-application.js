@@ -201,9 +201,22 @@
           box-sizing: border-box;
         }
       }
+      #lulaApplicationForm[hidden], #lulaHiringNotice[hidden],
+      #lulaCheckReceipt[hidden], #lulaRetryAvailability[hidden] { display: none !important; }
+
+      #lulaHiringNotice p { margin-bottom: 14px; }
+      #lulaCheckReceipt { margin-top: 12px; }
     </style>
 
-    <form class="lula-app" id="lulaApplicationForm">
+    <section class="lula-app" id="lulaHiringNotice" aria-live="polite">
+      <div class="lula-card">
+        <h2 id="lulaHiringTitle">Checking hiring availability…</h2>
+        <p id="lulaHiringMessage">We're checking which Lula locations are accepting applications.</p>
+        <button id="lulaRetryAvailability" class="lula-button" type="button" hidden>Check Hiring Availability</button>
+      </div>
+    </section>
+
+    <form class="lula-app" id="lulaApplicationForm" hidden>
       <div class="lula-card">
         <h2><strong>Before You Apply</strong></h2>
         <p>
@@ -296,11 +309,8 @@
         <h2><strong>Store, Role & Availability</strong></h2>
 
         <label class="lula-label" for="primaryStore">Primary Store Applying To *</label>
-        <select class="lula-select" id="primaryStore" name="primaryStore" required>
-          <option value="">Choose one</option>
-          <option value="WestSea">WestSea</option>
-          <option value="Sodo">Sodo</option>
-          <option value="Kent">Kent</option>
+        <select class="lula-select" id="primaryStore" name="primaryStore" required disabled>
+          <option value="">Checking hiring availability…</option>
         </select>
 
         <label class="lula-label" for="role">Role Applying For *</label>
@@ -442,9 +452,10 @@
         </div>
 
         <br>
-        <button class="lula-button" type="submit">Submit Application</button>
+        <button class="lula-button" type="submit" disabled>Submit Application</button>
 
-        <div id="lulaStatus" class="lula-status"></div>
+        <div id="lulaStatus" class="lula-status" role="status" aria-live="polite"></div>
+        <button id="lulaCheckReceipt" class="lula-button" type="button" hidden>Check Submission Status</button>
       </div>
     </form>
   `;
@@ -457,6 +468,124 @@
   // Get the submit button so it can be disabled immediately
   // after a valid submission begins.
   const submitButton = form.querySelector('button[type="submit"]');
+  const primaryStore = document.getElementById("primaryStore");
+  const hiringNotice = document.getElementById("lulaHiringNotice");
+  const hiringTitle = document.getElementById("lulaHiringTitle");
+  const hiringMessage = document.getElementById("lulaHiringMessage");
+  const retryAvailability = document.getElementById("lulaRetryAvailability");
+  const checkReceiptButton = document.getElementById("lulaCheckReceipt");
+
+  let stores = [];
+  let availabilityKnown = false;
+  let formWasOpened = false;
+  let submitting = false;
+  let unresolvedReceipt = null;
+  let availabilityRequest = 0;
+
+  function randomToken() {
+    return Array.from(crypto.getRandomValues(new Uint8Array(16)),
+      value => value.toString(16).padStart(2, "0")).join("");
+  }
+
+  // Apps Script redirects ContentService responses; JSONP lets the external Carrd
+  // page read these two strictly read-only, non-sensitive endpoints.
+  function requestHiringData(action, params = {}) {
+    return new Promise((resolve, reject) => {
+      const callback = "lulaHiringAvailability_" + randomToken();
+      const url = new URL(APPS_SCRIPT_URL);
+      url.searchParams.set("action", action);
+      url.searchParams.set("callback", callback);
+      url.searchParams.set("_", String(Date.now()));
+      Object.entries(params).forEach(([key, value]) => url.searchParams.set(key, value));
+
+      const script = document.createElement("script");
+      let timeout;
+      function cleanup() {
+        clearTimeout(timeout);
+        script.remove();
+        delete window[callback];
+      }
+      window[callback] = result => { cleanup(); resolve(result); };
+      script.onerror = () => { cleanup(); reject(new Error("The hiring system could not be reached.")); };
+      timeout = setTimeout(() => { cleanup(); reject(new Error("The hiring system did not respond.")); }, 12000);
+      script.src = url.toString();
+      document.head.appendChild(script);
+    });
+  }
+
+  function updateSubmitButton() {
+    const disabled = submitting || !!unresolvedReceipt || !availabilityKnown || !stores.length;
+    submitButton.disabled = disabled;
+    submitButton.textContent = submitting ? "Submitting..." : unresolvedReceipt ? "Submission pending" : "Submit Application";
+    submitButton.style.cursor = disabled ? "not-allowed" : "pointer";
+    submitButton.style.opacity = disabled ? "0.65" : "1";
+  }
+
+  function showHiringNotice(title, message, retry = true) {
+    hiringTitle.textContent = title;
+    hiringMessage.textContent = message;
+    retryAvailability.hidden = !retry;
+    hiringNotice.hidden = false;
+  }
+
+  async function readOpenStores() {
+    const result = await requestHiringData("hiringAvailability");
+    if (!result || result.success !== true || !Array.isArray(result.stores) ||
+        !result.stores.every(item => item && typeof item.store === "string" && typeof item.label === "string")) {
+      throw new Error(result && result.message || "We could not check hiring availability. Please try again shortly.");
+    }
+    return result.stores;
+  }
+
+  function applyHiringAvailability(openStores) {
+    const selected = primaryStore.value;
+    stores = openStores;
+    availabilityKnown = true;
+    primaryStore.replaceChildren(new Option("Choose one", ""));
+    stores.forEach(item => primaryStore.add(new Option(item.label, item.store)));
+    if (stores.some(item => item.store === selected)) primaryStore.value = selected;
+    primaryStore.disabled = !stores.length;
+
+    if (stores.length) {
+      formWasOpened = true;
+      hiringNotice.hidden = true;
+      form.hidden = false;
+    } else {
+      showHiringNotice("We're not hiring right now", "Thank you for your interest in joining Lula Coffee Co. Please check back for future openings.");
+      // Keep an already-started form and its answers if availability changes mid-session.
+      form.hidden = !formWasOpened;
+    }
+    updateSubmitButton();
+  }
+
+  function handleAvailabilityError(error) {
+    availabilityKnown = false;
+    primaryStore.disabled = true;
+    showHiringNotice("Hiring availability is temporarily unavailable",
+      error.message || "Please try again shortly.");
+    form.hidden = !formWasOpened;
+    updateSubmitButton();
+  }
+
+  async function refreshHiringAvailability() {
+    if (submitting || unresolvedReceipt) return;
+    const request = ++availabilityRequest;
+    availabilityKnown = false;
+    primaryStore.disabled = true;
+    retryAvailability.disabled = true;
+    updateSubmitButton();
+    try {
+      const openStores = await readOpenStores();
+      if (request === availabilityRequest) applyHiringAvailability(openStores);
+    } catch (error) {
+      if (request === availabilityRequest) handleAvailabilityError(error);
+    } finally {
+      if (request === availabilityRequest) retryAvailability.disabled = false;
+    }
+  }
+
+  retryAvailability.addEventListener("click", refreshHiringAvailability);
+  refreshHiringAvailability();
 
   phoneInput.addEventListener("input", function (e) {
     let value = e.target.value.replace(/\D/g, "");
@@ -505,8 +634,95 @@
     });
   }
 
+  function showSubmissionConfirmation() {
+    submitting = false;
+    unresolvedReceipt = null;
+    // Only called after Intake confirms that the application row was actually recorded.
+    hiringNotice.hidden = true;
+    form.innerHTML = `
+      <div class="lula-card">
+        <h2><strong>Thank you for applying to join Lula Coffee Co.</strong></h2>
+
+        <p>Your application has been successfully received.</p>
+
+        <p><strong>Now let's find out if Lula and you belong.</strong></p>
+
+        <p>
+          We'll thoughtfully review your application, resume, VIA Character Strengths,
+          and written responses to learn more about who you are and how you show up for others.
+        </p>
+
+        <p>
+          If it looks like there may be a strong mutual fit, we'll reach out with the
+          next step in our hiring process.
+        </p>
+
+        <p>
+          Thank you for the time, care, and effort you've invested in your application.
+          We look forward to getting to know you.
+        </p>
+      </div>
+    `;
+
+    // Bring the applicant back to the confirmation
+    // instead of leaving them at the bottom of the old application.
+    form.scrollIntoView({
+      behavior: "smooth",
+      block: "start"
+    });
+
+  }
+
+  async function resolveSubmissionReceipt() {
+    if (!unresolvedReceipt) return;
+    checkReceiptButton.hidden = true;
+    // A short polling window also handles processing delays or a lost POST response.
+    let state = "unknown";
+    for (let attempt = 0; attempt < 4; attempt++) {
+      if (attempt) await new Promise(resolve => setTimeout(resolve, 2500));
+      try {
+        const result = await requestHiringData("submissionReceipt", { receipt: unresolvedReceipt });
+        state = result && result.state || "unknown";
+      } catch (_) {
+        state = "unknown";
+      }
+      if (["accepted", "store_closed", "availability_unavailable", "unconfirmed"].includes(state)) break;
+    }
+
+    submitting = false;
+    if (state === "accepted") {
+      showSubmissionConfirmation();
+      return;
+    }
+
+    status.className = "lula-status error";
+    if (state === "store_closed" || state === "availability_unavailable") {
+      // These are explicit server rejections before any applicant data is written.
+      unresolvedReceipt = null;
+      status.textContent = state === "store_closed"
+        ? "That store is no longer accepting applications. Your answers are still here. Please select an available location."
+        : "We could not check which stores are hiring. Your answers are still here. Please try again shortly.";
+      await refreshHiringAvailability();
+    } else {
+      // A missing receipt does not prove that the POST failed. Do not encourage a duplicate.
+      status.textContent = "We couldn't confirm your application was received. Please check for a confirmation email or use Check Submission Status before submitting again.";
+      checkReceiptButton.hidden = false;
+    }
+    updateSubmitButton();
+  }
+
+  checkReceiptButton.addEventListener("click", async () => {
+    if (submitting || !unresolvedReceipt) return;
+    submitting = true;
+    updateSubmitButton();
+    status.className = "lula-status success";
+    status.textContent = "Checking whether your application was received…";
+    await resolveSubmissionReceipt();
+  });
+
   form.addEventListener("submit", async function (event) {
     event.preventDefault();
+    if (submitting || unresolvedReceipt || !availabilityKnown || !stores.length) return;
 
     const selectedDays = Array.from(
       form.querySelectorAll('input[name="daysAvailable"]:checked')
@@ -520,10 +736,8 @@
 
     // DUPLICATE-SUBMISSION PROTECTION:
     // Disable the button before any file processing or network request begins.
-    submitButton.disabled = true;
-    submitButton.textContent = "Submitting...";
-    submitButton.style.cursor = "not-allowed";
-    submitButton.style.opacity = "0.65";
+    submitting = true;
+    updateSubmitButton();
 
     status.className = "lula-status success";
     status.innerHTML = "<strong>Thank you for applying to join Lula Coffee Co.</strong><br><br>Please wait while we securely upload your application, resume, and VIA Character Strengths results to the Lula Hiring System.<br><br><strong>This may take a minute or two. Please don't close this page until the upload is complete.</strong>";
@@ -534,7 +748,20 @@
       const resumeUpload = await fileToBase64(formData.get("resumeFile"));
       const viaUpload = await fileToBase64(formData.get("viaFile"));
 
+      // Recheck after file preparation and immediately before sending the application.
+      const openStores = await readOpenStores();
+      applyHiringAvailability(openStores);
+      if (!stores.some(item => item.store === formData.get("primaryStore"))) {
+        submitting = false;
+        status.className = "lula-status error";
+        status.textContent = "That store is no longer accepting applications. Your answers are still here. Please select an available location.";
+        updateSubmitButton();
+        return;
+      }
+
+      const receipt = randomToken();
       const payload = {
+        submissionReceipt: receipt,
         firstName: formData.get("firstName"),
         lastName: formData.get("lastName"),
         preferredName: formData.get("preferredName"),
@@ -560,49 +787,24 @@
         viaFile: viaUpload
       };
 
-      await fetch(APPS_SCRIPT_URL, {
-        method: "POST",
-        mode: "no-cors",
-        headers: {
-          "Content-Type": "text/plain;charset=utf-8"
-        },
-        body: JSON.stringify(payload)
-      });
+      unresolvedReceipt = receipt;
+      // Even a network error may mean the server received the application.
+      // Check its receipt; never automatically retry the POST.
+      try {
+        await fetch(APPS_SCRIPT_URL, {
+          method: "POST",
+          mode: "no-cors",
+          headers: {
+            "Content-Type": "text/plain;charset=utf-8"
+          },
+          body: JSON.stringify(payload)
+        });
+      } catch (networkError) {
+        console.error(networkError);
+      }
 
-      // SUCCESS:
-      // Replace the entire application with a confirmation card.
-      form.innerHTML = `
-        <div class="lula-card">
-          <h2><strong>Thank you for applying to join Lula Coffee Co.</strong></h2>
-
-          <p>Your application has been successfully received.</p>
-
-          <p><strong>Now let's find out if Lula and you belong.</strong></p>
-
-          <p>
-            We'll thoughtfully review your application, resume, VIA Character Strengths,
-            and written responses to learn more about who you are and how you show up for others.
-          </p>
-
-          <p>
-            If it looks like there may be a strong mutual fit, we'll reach out with the
-            next step in our hiring process.
-          </p>
-
-          <p>
-            Thank you for the time, care, and effort you've invested in your application.
-            We look forward to getting to know you.
-          </p>
-        </div>
-      `;
-
-      // Bring the applicant back to the confirmation
-      // instead of leaving them at the bottom of the old application.
-      form.scrollIntoView({
-        behavior: "smooth",
-        block: "start"
-      });
-
+      // No-cors responses are opaque. Read the receipt instead of assuming success.
+      await resolveSubmissionReceipt();
     } catch (error) {
       console.error(error);
 
@@ -610,12 +812,15 @@
       status.textContent =
         error.message || "Something went wrong. Please try again.";
 
-      // DUPLICATE-SUBMISSION PROTECTION:
-      // Submission failed, so allow the applicant to try again.
-      submitButton.disabled = false;
-      submitButton.textContent = "Submit Application";
-      submitButton.style.cursor = "pointer";
-      submitButton.style.opacity = "1";
+      submitting = false;
+      if (unresolvedReceipt) {
+        status.textContent = "We couldn't confirm your application was received. Please check your confirmation email or use Check Submission Status before submitting again.";
+        checkReceiptButton.hidden = false;
+      } else {
+        // The POST has not begun, so preserve all answers and allow another attempt.
+        await refreshHiringAvailability();
+      }
+      updateSubmitButton();
     }
   });
 })();
